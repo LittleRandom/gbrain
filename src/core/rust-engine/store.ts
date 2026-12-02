@@ -5,6 +5,7 @@
  */
 import { LATEST_SCHEMA_VERSION } from '../schema-migrations/latest.generated.ts';
 import { mapStoreError } from './store-errors.ts';
+import type { RestoreCensus, RestoreQuarantinePlan, RestoreQuarantineReport } from './restore-types.ts';
 
 /** Worker threads the store's pool runs its calls on. One write runs at a time; reads overlap. */
 const STORE_POOL_THREADS = 4;
@@ -14,7 +15,7 @@ const STORE_SHUTDOWN_WAIT_MS = 5_000;
 /** The napi `Brain`: every method returns a promise and rejects with an `Error` carrying a `code`. */
 export interface StoreBrain {
   readonly isOpen: boolean;
-  open(path: string, options?: { schemaVersion?: number; createdBy?: string }): Promise<unknown>;
+  open(path: string, options?: { schemaVersion?: number; createdBy?: string; keepSeedFormat?: boolean }): Promise<unknown>;
   close(): Promise<void>;
   // The store's methods are documented in rust/README.md; each member module types what it sends and reads.
   [method: string]: any;
@@ -31,6 +32,12 @@ export interface RustStore {
    * Every value is the column's text form (`::text`, UTC) or null. Not a BrainEngine member.
    */
   importRelation(seedId: string, relation: string, rows: SeedRow[], digests?: SeedDigest[]): Promise<SeedImportResult>;
+  /**
+   * Records that the primary's owner-only held flag (a catalog comment no row shows) was set when the seed read it, so
+   * this store holds too (rust/docs/store/seed.md). Resolves true when the record was written. Rejects `invalid_state`
+   * for another seed's store. Not a BrainEngine member.
+   */
+  holdOwnerOnly(seedId: string): Promise<boolean>;
   /**
    * Applies one batch of the primary's changes to a relation: the rows `keys` name are stored (with the digests in
    * `digests`, by sort key) or, when `rows` has none for a key, deleted. One write transaction; an entry written at a
@@ -49,6 +56,12 @@ export interface RustStore {
     seedId: string, relation: string, generation: number, lo: string | null, hi: string | null,
     rows: SeedRow[], digests: SeedDigest[],
   ): Promise<SeedFollowResult>;
+  /**
+   * The id of the seed that owns this store (the seed record every follow call checks), or null for a store no seed has
+   * written to. Read only (rust/docs/store/seed.md). An addon built before this read lacks it: the call rejects, never
+   * guesses. Not a BrainEngine member.
+   */
+  storedSeedId(): Promise<string | null>;
   /** The entry count and digest of the digest entries with a sort key in `[lo, hi)` (hex; null is unbounded). */
   relationDigest(seedId: string, relation: string, lo: string | null, hi: string | null): Promise<SeedIntervalDigest>;
   /**
@@ -82,6 +95,19 @@ export interface RustStore {
   snapshotTo(target: string, options: StoreSnapshotOptions): Promise<StoreSnapshotManifest>;
   /** Asks the snapshot `opId` to stop; true when one was running. It returns at once and does not wait for the copy. */
   snapshotCancel(opId: string): boolean;
+  /**
+   * `gbrain backup restore` only (not a BrainEngine member): one read of what could still run in a restored store, the
+   * authority it holds and the settings a restore changes, with the named `blockers` that refuse a publish. An addon built
+   * before the restore step lacks it (`restoreAddonSupportsSafety`).
+   */
+  restoreCensus(purgeRequestIds: string[]): Promise<RestoreCensus>;
+  /**
+   * `gbrain backup restore` only: detaches sources, rebases managed paths and origins, turns off automation settings,
+   * cancels unfinished jobs, in one write transaction. It revokes nothing: a live OAuth client or local writer is the
+   * blocker `archived_authority`. Rejects `restore_refused` while a blocker stands, `invalid_argument` when the plan
+   * does not match the store and `invalid_state` for a restore id already applied; each leaves the store as it was.
+   */
+  restoreQuarantine(plan: RestoreQuarantinePlan): Promise<RestoreQuarantineReport>;
   close(): Promise<void>;
 }
 
@@ -205,7 +231,7 @@ export interface FactFingerprints {
 /** A primary table the seed leaves behind on purpose, and the read that differs on the seeded store. */
 export interface SeedNotCopied {
   table: string;
-  kind: 'jobs' | 'telemetry' | 'cache' | 'machine_local' | 'segmented_body';
+  kind: 'jobs' | 'telemetry' | 'cache' | 'machine_local' | 'segmented_body' | 'lock_anchor';
   read: string;
   /** Rows of the table that are brain state: counted as the gap `gap`, not lost. */
   gap_rows: { gap: string; column: string; equals: string } | null;
@@ -235,13 +261,27 @@ export interface SeedImportResult {
   losses: Record<string, number>;
 }
 
+const NO_HELD_RECORD = 'this addon has no seedOwnerOnlyHeld: install the addon built with this gbrain';
+
+const NO_STORED_SEED_ID = 'this addon has no storedSeedId: install the addon built with this gbrain';
+
+/** How a caller opens the store beyond its path. */
+export interface OpenRustStoreOptions {
+  /**
+   * Leave a store that holds a seed record at the format number it has. The shadow seed passes it when it opens a
+   * store it may resume: it checks the build and the schema before it writes a row, and its first write moves the
+   * store to the seeded-store number (rust/docs/store/format.md, format 19).
+   */
+  keepSeedFormat?: boolean;
+}
+
 /** Opens (or creates) the brain store at `databasePath`. A second open of the same directory rejects `rust_store_locked`. */
-export async function openRustStore(addon: object, databasePath: string): Promise<RustStore> {
+export async function openRustStore(addon: object, databasePath: string, options: OpenRustStoreOptions = {}): Promise<RustStore> {
   const { Pool, Brain } = addon as StoreAddon;
   const pool = new Pool(STORE_POOL_THREADS);
   const brain = new Brain(pool);
   try {
-    await brain.open(databasePath, { schemaVersion: LATEST_SCHEMA_VERSION, createdBy: 'gbrain' });
+    await brain.open(databasePath, { schemaVersion: LATEST_SCHEMA_VERSION, createdBy: 'gbrain', ...(options.keepSeedFormat ? { keepSeedFormat: true } : {}) });
   } catch (error) {
     await pool.shutdown(0).catch(() => undefined);
     throw mapStoreError(error, { member: 'connect' });
@@ -256,7 +296,20 @@ export async function openRustStore(addon: object, databasePath: string): Promis
   };
   return {
     brain,
-    importRelation: (seedId, relation, rows, digests) => call('importRelation', () => brain.importRelation(seedId, relation, rows, digests ?? null)),
+    // An addon built before the held record cannot keep it or the global marks: it refuses by name, whether or not this
+    // primary is held, rather than seed a store that a later hold or global mark would leave reading open.
+    importRelation: (seedId, relation, rows, digests) => call('importRelation', () => {
+      if (typeof brain.seedOwnerOnlyHeld !== 'function') throw new Error(NO_HELD_RECORD);
+      return brain.importRelation(seedId, relation, rows, digests ?? null);
+    }),
+    holdOwnerOnly: seedId => call('seedOwnerOnlyHeld', () => {
+      if (typeof brain.seedOwnerOnlyHeld !== 'function') throw new Error(NO_HELD_RECORD);
+      return brain.seedOwnerOnlyHeld(seedId);
+    }),
+    storedSeedId: () => call('storedSeedId', () => {
+      if (typeof brain.storedSeedId !== 'function') throw new Error(NO_STORED_SEED_ID);
+      return brain.storedSeedId();
+    }),
     replaceRelationRows: (seedId, relation, generation, keys, rows, digests) =>
       call('replaceRelationRows', () => brain.replaceRelationRows(seedId, relation, generation, keys, rows, digests)),
     replaceInterval: (seedId, relation, generation, lo, hi, rows, digests) =>
@@ -271,6 +324,8 @@ export async function openRustStore(addon: object, databasePath: string): Promis
       if (typeof brain.snapshotCancel !== 'function') throw mapStoreError(new Error('this addon has no snapshotCancel'), { member: 'snapshotCancel' });
       return brain.snapshotCancel(opId) as boolean;
     },
+    restoreCensus: (purgeRequestIds) => call('restoreCensus', () => brain.restoreCensus(purgeRequestIds)),
+    restoreQuarantine: (plan) => call('restoreQuarantine', () => brain.restoreQuarantine(plan)),
     async close() {
       try { await brain.close(); } finally { await pool.shutdown(STORE_SHUTDOWN_WAIT_MS).catch(() => undefined); }
     },
@@ -284,6 +339,28 @@ export async function openRustStore(addon: object, databasePath: string): Promis
  * "Verifying a copy"). A damaged file is the `integrity` verdict, not a rejection; a file that is missing or was not
  * closed cleanly rejects `rust_store_unreadable`.
  */
+/**
+ * Which seed owns the brain directory `dir`, read through a read-only open that writes nothing (`Pool.storedSeedIdAt`): `read` is
+ * false, with no seed id, when that open cannot run (an addon built before it, a record file a crash left open, a store another
+ * handle holds, or any other failure), so the caller asks through its own open instead. Never throws.
+ */
+export async function storedSeedIdAt(addon: object, dir: string): Promise<{ read: true; seedId: string | null } | { read: false }> {
+  const { Pool } = addon as { Pool?: new (threads: number) => StorePool & { storedSeedIdAt?: (dir: string) => Promise<unknown> } };
+  if (typeof Pool !== 'function') return { read: false };
+  let pool: (StorePool & { storedSeedIdAt?: (dir: string) => Promise<unknown> }) | null = null;
+  try {
+    pool = new Pool(1);
+    if (typeof pool.storedSeedIdAt !== 'function') return { read: false };
+    const held = await pool.storedSeedIdAt(dir);
+    if (held === null || typeof held === 'string') return { read: true, seedId: held };
+    return { read: false };
+  } catch { // silent-read-ok: a read-only open that cannot run hands the question to the caller's own open, which reports its error
+    return { read: false };
+  } finally {
+    await pool?.shutdown(STORE_SHUTDOWN_WAIT_MS).then(() => undefined, () => undefined);
+  }
+}
+
 export async function verifyStoreDir(addon: object, dir: string, expected?: StoreSnapshotManifest): Promise<StoreVerifyReport> {
   const { Pool } = addon as { Pool: new (threads: number) => StorePool & { verifyStoreDir?: (dir: string, options: object) => Promise<unknown> } };
   const pool = new Pool(1);

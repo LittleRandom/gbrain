@@ -4,19 +4,22 @@ Part of the store contract in [rust/README.md](../../README.md) ("The brain stor
 
 Pages are keyed `(source_id, slug)`; `sourceId` defaults to `default`, and a source that does not
 exist rejects `source_not_found`. Slugs go through PGLite's `validateSlug` (`invalid_slug`) and are
-lower-cased. A `Page` is PGLite's `Page` plus `page_kind`; every date (`created_at`, `updated_at`,
+stored lower-cased and composed to Unicode NFC. `readPageSnapshot` finds a page by the caller's lower-cased spelling
+first (a page stored before slugs were composed keeps its decomposed key, and a read by that spelling returns it even
+beside a composed twin), then by the normal spelling. A `Page` is PGLite's `Page` plus `page_kind`; every date (`created_at`, `updated_at`,
 `updated_at_iso`, `deleted_at`, `effective_date`, `ingested_at`) is an ISO string with microseconds
 (`2026-08-10T12:00:00.000123Z`) or `null`, and the TypeScript wrapper turns them into `Date`.
 A page's `knowledge_revision` is a UUID that changes when its type, kind, title, body, timeline,
 frontmatter, deletion or tags change. `text_projection_revision` is `null` until chunks are
-installed for that revision. `listPages` and `resolveSlugs` scan every page; there are no
-secondary indexes yet.
+installed for that revision. `resolveSlugs` scans every page, and so does `listPages` unless it sorts by
+`updated_at` with no type, tag or slug filter; the only secondary indexes are the keyed lookups
+([keyed-index.md](keyed-index.md)).
 
 | JS | Resolves | Mirrors |
 | --- | --- | --- |
-| `brain.readPageSnapshot(slug, { sourceId?, sourceIds?, includeDeleted?, resolveAlias? }?)` | `{ page, tags, revision, sourceIncarnation, withdrawals }` or `null`. `sourceIds` wins over `sourceId`; with neither, the first match, `default` first. With `resolveAlias`, an exact-slug miss reads the page a slug alias names, in the first source in scope whose source is live (any source with `includeDeleted`) and whose named page passes the soft-delete rule. `requireUnambiguous` rejects `page_ambiguous` when more than one readable page (exact or alias) matches, `requireLiveSource` requires the page's source to exist and not be archived, and `preserveExactIdentity` leaves an alias unfollowed when its source holds a page at the slug itself in any deletion state; the native binding accepts all three. `withdrawals` lists the source's withdrawals under subject `*` or the slug, then the slug's purge tombstones (`purged: true`), each earliest per `(visibility, fact_hash)` and `world` only under `excludePrivate`; a source with a subject-`*` tombstone adds `globalPurges` (`{ count, latest, world_only }`) and every such tombstone in `globalPurgeRows` (`page_withdrawals.rs`). The current TypeScript member (`src/core/rust-engine/store-members/pages.ts`) accepts only `sourceId`, `sourceIds` and `includeDeleted` (it refuses the other options, `resolveAlias` among them) and only decodes `snapshot.page` with `toGetPage`: it neither filters or drops `globalPurgeRows` nor overlays withdrawals or purges on the text, and `src/core/rust-engine/snapshot-overlay.ts` does not exist in this checkout; `readPageSnapshotsBatch` answers the same fields | `readPageSnapshot` |
+| `brain.readPageSnapshot(slug, { sourceId?, sourceIds?, includeDeleted?, excludePrivate?, resolveAlias? }?)` | `{ page, tags, revision, sourceIncarnation, withdrawals }` or `null`. `sourceIds` wins over `sourceId`; with neither, the first match, `default` first. A page the `excludePrivate` page policy hides reads as `null`. With `resolveAlias`, an exact-slug miss reads the page a slug alias names, in the first source in scope whose source is live (any source with `includeDeleted`) and whose named page passes the soft-delete rule. `requireUnambiguous` rejects `page_ambiguous` when more than one readable page (exact or alias) matches, `requireLiveSource` requires the page's source to exist and not be archived, and `preserveExactIdentity` leaves an alias unfollowed when its source holds a page at the slug itself in any deletion state; the native binding accepts all three. `withdrawals` lists the source's withdrawals under subject `*` or the slug, then the slug's purge tombstones (`purged: true`), each earliest per `(visibility, fact_hash)` and `world` only under `excludePrivate`; a source with a subject-`*` tombstone adds `globalPurges` (`{ count, latest, world_only }`) and every such tombstone in `globalPurgeRows` (`page_withdrawals.rs`). The current TypeScript member (`src/core/rust-engine/store-members/pages.ts`) accepts only `sourceId`, `sourceIds` and `includeDeleted` (it refuses the other options, `resolveAlias` among them; the `getPage` member below also sends `excludePrivate`) and only decodes `snapshot.page` with `toGetPage`: it neither filters or drops `globalPurgeRows` nor overlays withdrawals or purges on the text, and `src/core/rust-engine/snapshot-overlay.ts` does not exist in this checkout; `readPageSnapshotsBatch` answers the same fields | `readPageSnapshot` |
 | `brain.putPage(slug, page, { sourceId?, allowEmptyOverwrite?, expectedRevision?, force?, chunks?, index? }?)` | the stored `Page`. By default the store also installs chunks and seals the page (see "Chunks and keyword search"); `index: false` writes the page alone, which is what the TypeScript engine always passes, as PGLite's `putPage` writes no chunks | `putPage` |
-| `brain.listPages(filters?)` | `Page[]` (default `limit` 100). Filters: `type`, `tag`, `updated_after`, `updatedAfterKeyset { updatedAt, slug }`, `slugPrefix` (literal), `excludeSlugPrefixes`, `slugAfter`, `sourceId`, `sourceIds`, `includeDeleted`, `sort` (`updated_desc` default, `updated_asc`, `created_desc`, `slug`) | `listPages` |
+| `brain.listPages(filters?)` | `Page[]` (default `limit` 100). Filters: `type`, `tag`, `updated_after`, `updatedAfterKeyset { updatedAt, slug }`, `slugPrefix` (literal), `excludeSlugPrefixes`, `slugAfter`, `sourceId`, `sourceIds`, `includeDeleted`, `excludePrivate` (the store page policy; the TypeScript member reads it through `storePagePolicy`, as `getPage` does, and serves a remote caller's plain record on an unrestricted brain with the `callerRecord` opt-in), `sort` (`updated_desc` default, `updated_asc`, `created_desc`, `slug`) | `listPages` |
 | `brain.countPages({ sourceId? }?)` | number of live pages | `countPages` |
 | `brain.lockPageKeys([{ sourceId, slug }])` | `null`. One process owns the brain and one write runs at a time, so keys are already held; it checks the keys are well formed | `lockPageKeys` |
 | `brain.resolveSlugs(partial, { sourceId?, sourceIds?, excludePrivate? }?)` | `[slug]` for the exact live slug. Otherwise up to five slugs of live pages whose title passes pg_trgm `title % partial` (similarity 0.3 or more) or whose slug matches `ILIKE '%partial%'`, best similarity first, then slug and source id in byte order, as the SQL engines order them. Scores come from the store's pg_trgm port (`keyword/trgm.rs`) | `resolveSlugs` |
@@ -93,6 +96,14 @@ PGLite lets four `pages` columns hold NULL, and the page record holds NULL in th
 | `content_hash` | a shell page whose body is not published yet, as `createSegmentedPageShell` leaves it | the page_body family; `putPage` always sets a hash |
 | `chunker_version` | a record written before the store recorded one; the seal state reads it as 0 | nothing new: `putPage` and a seal always set it (see `putPage` above); not part of the page JSON (PGLite's `rowToPage` leaves it out) |
 
+- The TypeScript `getPage` member reads the snapshot and decodes its page. Under `excludePrivate` it serves the
+  page policy (`storePagePolicy` with the `callerReaders`, `callerRecord` and `pageRows` opt-ins; `listPages` takes
+  the same) and refuses a caller with a private-readable grant (named refusal `private_grant`: the shadow reads a
+  returned private page as a leak), a caller record on a restricted brain (`folder_rules_unseeded`), a global
+  owner-only mark under the lineage form (`owner_only_closed`), and a page whose snapshot lists a withdrawal or
+  a source `*` purge (named refusal `withdrawal_overlay`): PGLite overlays them on the text it returns, and the member does not. So one world `*` purge in a source makes every `excludePrivate` `getPage` in
+  that source refuse. Without `excludePrivate` the member still returns the stored text; a shadow sample of such a
+  page reads as a diff, never a match.
 - The page JSON (`getPage`, `readPageSnapshot`, `listPages`) and version rows send each NULL as `null`. The
   TypeScript codec turns a `null` body into PGLite's segmented page: `compiled_truth` and `timeline` read as `''`
   behind getters that throw `page_body_segmented`. `content_hash` stays `null`.
@@ -107,7 +118,7 @@ PGLite lets four `pages` columns hold NULL, and the page record holds NULL in th
   throws the raw Postgres error (code `23514`); the store uses `constraint_violation` with the same message.
 - A version snapshot copies the page's NULLs.
 - Format: records written before these fields were nullable hold strings and read unchanged; a record without
-  `chunker_version` reads it as NULL, and `chunker_version` is written only when set. This change took no format number; the store is at format 7
+  `chunker_version` reads it as NULL, and `chunker_version` is written only when set. This change took no format number; the store is at format 20
   now ([format.md](format.md)).
 
 ## Search timeline

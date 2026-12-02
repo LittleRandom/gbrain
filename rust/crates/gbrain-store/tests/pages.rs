@@ -47,6 +47,29 @@ fn code(e: gbrain_store::StoreError) -> &'static str {
 }
 
 #[test]
+fn a_page_written_under_a_decomposed_spelling_reads_by_that_spelling_and_by_its_composed_one() {
+    let dir = TempDir::new("pages-nfc-read");
+    let store = open(&dir);
+    let decomposed = "notes/cafe\u{301}";
+    let composed = "notes/caf\u{e9}";
+    let written = put(&store, decomposed, "body");
+    assert_eq!(
+        written["slug"], composed,
+        "a write stores the composed slug"
+    );
+    for spelling in [decomposed, composed, "NOTES/CAFE\u{301}", "Notes/Caf\u{c9}"] {
+        let snap = store
+            .read_page_snapshot(spelling, &ReadScope::default())
+            .unwrap();
+        assert_eq!(
+            snap.map(|s| s["page"]["slug"].clone()),
+            Some(json!(composed)),
+            "read by {spelling:?}"
+        );
+    }
+}
+
+#[test]
 fn an_empty_brain_has_no_pages_and_a_missing_slug_is_null() {
     let dir = TempDir::new("pages-empty");
     let store = open(&dir);
@@ -1136,6 +1159,69 @@ fn resolve_alias_follows_a_rename_alias_and_require_unambiguous_refuses_two_cand
         read(json!({ "resolveAlias": true, "preserveExactIdentity": true, "sourceId": "default" }))
             .unwrap()
             .is_none()
+    );
+}
+
+/// A page the caller may not see at an aliased slug fails closed: the read answers nothing, and the
+/// alias target never stands in for it. A slug that holds no page answers the alias. A page the
+/// caller may see keeps its identity, and a read with no `excludePrivate` (a trusted local caller)
+/// is unchanged.
+#[test]
+fn a_hidden_page_at_an_aliased_slug_fails_closed() {
+    let dir = TempDir::new("pages-alias-hidden-exact");
+    let store = open(&dir);
+    let private: PageInput = serde_json::from_value(json!({
+        "type": "person", "title": "Hidden", "compiled_truth": "hidden",
+        "frontmatter": { "visibility": "private" },
+    }))
+    .unwrap();
+    let readers: PageInput = serde_json::from_value(json!({
+        "type": "person", "title": "Readers", "compiled_truth": "readers",
+        "frontmatter": { "readable_by": ["bob-example"] },
+    }))
+    .unwrap();
+    let policy = json!({ "honorAliases": true, "entityPrivacy": true });
+    let read = |slug: &str, exclude: bool| {
+        let mut v = json!({
+            "resolveAlias": true, "preserveExactIdentity": true,
+            "requireLiveSource": true, "sourceId": "default",
+        });
+        if exclude {
+            v["excludePrivate"] = policy.clone();
+        }
+        store
+            .read_page_snapshot(slug, &scope(v))
+            .unwrap()
+            .map(|s| s["page"]["slug"].as_str().unwrap().to_string())
+    };
+    for (old, new) in [
+        ("people/never-written", "people/target-missing"),
+        ("people/hidden-private", "people/target-private"),
+        ("people/hidden-readers", "people/target-readers"),
+        ("people/open-twin", "people/target-open"),
+    ] {
+        put(&store, old, "before the move");
+        assert_eq!(store.update_slug(old, new, None).unwrap(), 1);
+    }
+    for (slug, input) in [
+        ("people/hidden-private", &private),
+        ("people/hidden-readers", &readers),
+    ] {
+        store
+            .put_page(slug, input, &PutPageOptions::default())
+            .unwrap();
+    }
+    put(&store, "people/open-twin", "recreated");
+    let missing = read("people/never-written", true);
+    assert_eq!(missing.as_deref(), Some("people/target-missing"));
+    for hidden in ["people/hidden-private", "people/hidden-readers"] {
+        assert_eq!(read(hidden, true), None);
+        // The trusted local read still sees the page at the slug itself.
+        assert_eq!(read(hidden, false).as_deref(), Some(hidden));
+    }
+    assert_eq!(
+        read("people/open-twin", true).as_deref(),
+        Some("people/open-twin")
     );
 }
 

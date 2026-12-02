@@ -7,6 +7,7 @@
  *   gbrain household mark <slug> <event> [--on YYYY-MM-DD] [--due YYYY-MM-DD] [--note <text>] [--json]
  *   gbrain household list [--source <id>] [--json]
  *   gbrain household replace [--about <slug> [--role <role>]] [--source <id>] [--json]
+ *   gbrain household template [...]   H2's household template (household-template.ts)
  *
  * Every path dispatches through the trusted-local op layer (handleToolCall, remote: false), so the CLI and MCP share
  * one behavior. GBrain never acts: nothing here buys, pays, books, calls or sends.
@@ -17,6 +18,7 @@ import { exitCliError, usageError } from '../cli/cli-error.ts';
 import { HOUSEHOLD_SUBCOMMANDS, ROUTERS, subcommandHelpRequested } from '../cli/subcommands.ts';
 import { HOUSEHOLD_EVENTS } from '../core/ops/household.ts';
 import { HOUSEHOLD_KINDS } from '../core/household/record.ts';
+import { runHouseholdTemplate } from './household-template.ts';
 
 export { HOUSEHOLD_SUBCOMMANDS as SUBCOMMANDS } from '../cli/subcommands.ts';
 
@@ -28,24 +30,31 @@ const ADD_SHAPES: Record<string, string> = {
   appointment: 'gbrain household add appointment --title "Dentist" --cadence 6m --last-done 2026-06-15',
   return: 'gbrain household add return --title "Winter boots" --due 2026-12-03',
   credit: 'gbrain household add credit --title "Store credit" --due 2027-01-31 --amount 25 USD',
+  renewal: 'gbrain household add renewal --title "Streaming plan" --cancel-by 2026-12-04 --renews-on 2026-12-05 --recurs monthly --amount 15 USD',
 };
 
 export function printUsage(): void {
   process.stdout.write([
-    'gbrain household — bills, supplies, birthdays, school deadlines, returns and credits',
+    'gbrain household — bills, supplies, birthdays, school deadlines, returns, credits and renewals, at home or for a team',
     '  due     [--window <days>] [--kinds bill,supply] [--include at_risk|due|all] [--about <slug>] [--handled-by <who>]',
     '          [--as-of YYYY-MM-DD] [--limit N] [--source <id>] [--json]     what is overdue, at risk or coming up',
     '  add     <kind> --title <title> [--due D] [--recurs none|weekly|monthly|quarterly|yearly] [--cadence 30d] [--last-done D]',
     '          [--on MM-DD] [--lead-days N] [--amount N CUR] [--about slug,slug] [--about-role adult|child|helper|pet|home|other]',
     '          [--child] [--handled-by who] [--gift none|ideas|bought|given] [--proposed-verb v] [--proposed-note text]',
-    '          [--audience adults] [--school] [--note text] [--slug name] [--source <id>] [--json]',
+    '          [--cancel-by D] [--renews-on D] [--team <group>] [--audience adults|team] [--school] [--note text] [--slug name] [--source <id>] [--json]',
     `  mark    <slug> <event> [--on D] [--due D] [--note text] [--json]   events: ${HOUSEHOLD_EVENTS.join(', ')}`,
     '  list    [--source <id>] [--json]                                     every record, ranked',
     '  replace [--about slug,slug [--role adult|child|helper|pet|home|other]] [--source <id>] [--json]',
     '          recompute record readers from the placement table; --about narrows the records about a subject to adults first',
+    '  template [--household-members role:id,...|none] [--owner <id>] [--source <id>] [--harness <h>] [--yes] [--json]',
+    '          the household template (members, groups, folder rules, one 0600 key file per member); preview first, --yes applies',
+    '  template --status [--receipt <id>] | --resume <receipt id> --yes      the run\'s receipt with a read proof per member; finish a run',
     '',
     `Kinds: ${HOUSEHOLD_KINDS.join(', ')}. One example per kind:`,
     ...Object.values(ADD_SHAPES).map(s => `  ${s}`),
+    'A team record (read by the owner and the team\'s access group, under team/<group>/due/): add --team <group>, e.g.',
+    '  gbrain household add deadline --title "Quarterly report" --due 2026-12-03 --team team-a',
+    'What needs you this week at home and on your teams: gbrain at-risk [--audience home|team|all] [--team <group>] [--window-days N]',
     '',
     'GBrain never buys, pays, books, calls or sends: every proposed action needs your yes. Docs: docs/guides/household.md',
   ].join('\n') + '\n');
@@ -57,13 +66,13 @@ const FLAGS: Readonly<Record<string, string>> = {
   '--due': 'due', '--recurs': 'recurs', '--cadence': 'cadence', '--last-done': 'last_done', '--on': 'on', '--lead-days': 'lead_days',
   '--amount': 'amount', '--gift': 'gift', '--proposed-verb': 'proposed_verb', '--proposed-note': 'proposed_note', '--audience': 'audience',
   '--school': 'school', '--note': 'note', '--source': 'source_id', '--request-id': 'request_id', '--window': 'window_days', '--kinds': 'kinds',
-  '--include': 'include', '--as-of': 'as_of', '--limit': 'limit', '--role': 'role',
+  '--include': 'include', '--as-of': 'as_of', '--limit': 'limit', '--role': 'role', '--cancel-by': 'cancel_by', '--renews-on': 'renews_on', '--team': 'team',
 };
 const BOOLEAN_FLAGS = new Set(['child', 'school']);
 const NUMBER_FLAGS = new Set(['lead_days', 'amount', 'window_days', 'limit']);
 const LIST_FLAGS = new Set(['about', 'kinds']);
 const ADD_PARAMS = ['title', 'slug', 'about', 'about_role', 'child', 'handled_by', 'due', 'recurs', 'cadence', 'last_done', 'on', 'lead_days', 'amount',
-  'currency', 'gift', 'proposed_verb', 'proposed_note', 'audience', 'school', 'note', 'source_id', 'request_id'];
+  'currency', 'gift', 'proposed_verb', 'proposed_note', 'audience', 'school', 'note', 'source_id', 'request_id', 'cancel_by', 'renews_on', 'team'];
 
 /** Op params from the flags (--amount takes an optional currency after it), and the bare words in order. */
 function parseFlags(args: string[]): { values: Record<string, unknown>; words: string[] } {
@@ -84,6 +93,9 @@ function parseFlags(args: string[]): { values: Record<string, unknown>; words: s
   return { values, words };
 }
 
+const TEMPLATE_VALUES = new Set(['--household-members', '--owner', '--source', '--harness', '--receipt', '--resume']);
+const TEMPLATE_SWITCHES = new Set(['--yes', '--status', '--json']);
+
 const pick = (values: Record<string, unknown>, allowed: readonly string[]) => Object.fromEntries(Object.entries(values).filter(([k]) => allowed.includes(k)));
 
 function print(json: boolean, result: unknown, human: string): void {
@@ -94,6 +106,22 @@ export async function runHousehold(engine: BrainEngine, args: string[]): Promise
   const [sub, ...rest] = args;
   const json = args.includes('--json');
   if (!sub || subcommandHelpRequested(args, ROUTERS.household)) { printUsage(); return; }
+  if (sub === 'template') {
+    try {
+      const value = (flag: string): string | undefined => { const i = rest.indexOf(flag); return i < 0 ? undefined : rest[i + 1]; };
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i]!;
+        if (TEMPLATE_SWITCHES.has(a)) continue;
+        if (!TEMPLATE_VALUES.has(a)) throw usageError(`Unknown flag for gbrain household template: ${a}.`, `Use one of: ${[...TEMPLATE_VALUES, ...TEMPLATE_SWITCHES].join(', ')}.`, { code: 'unknown_flag' });
+        const v = rest[++i];
+        if (v === undefined || v.startsWith('--')) throw usageError(`${a} needs a value.`, 'For example: gbrain household template --household-members adult:adult-b,helper:helper,chat:family-chat');
+      }
+      await runHouseholdTemplate(engine, rest, json, value);
+    } catch (e) {
+      exitCliError(e, 'household', { json });
+    }
+    return;
+  }
   const { values, words } = parseFlags(rest.filter(a => a !== '--json'));
   try {
     if (sub === 'due' || sub === 'list') {
@@ -108,8 +136,8 @@ export async function runHousehold(engine: BrainEngine, args: string[]): Promise
       if (!kind || !(HOUSEHOLD_KINDS as readonly string[]).includes(kind)) {
         throw usageError(`gbrain household add needs a kind: ${HOUSEHOLD_KINDS.join(', ')}.`, `Example: ${ADD_SHAPES.bill}`);
       }
-      const result = await handleToolCall(engine, 'household_add', { kind, ...pick(values, ADD_PARAMS) }) as { slug: string; audience: string; records_replaced: string[] };
-      print(json, result, `Added ${result.slug} (readable by ${result.audience === 'adults' ? 'adults only' : 'adults, helpers and family chats'}).`
+      const result = await handleToolCall(engine, 'household_add', { kind, ...pick(values, ADD_PARAMS) }) as { slug: string; audience: string; team?: string; records_replaced: string[] };
+      print(json, result, `Added ${result.slug} (readable by ${result.audience === 'team' ? `team ${result.team}` : result.audience === 'adults' ? 'adults only' : 'adults, helpers and family chats'}).`
         + (result.records_replaced.length ? ` Re-placed ${result.records_replaced.length} record(s) about the same subject.` : ''));
       return;
     }
@@ -125,7 +153,7 @@ export async function runHousehold(engine: BrainEngine, args: string[]): Promise
       print(json, result, `Checked ${result.checked} household record(s); re-placed ${result.replaced.length}.`);
       return;
     }
-    throw usageError(`Unknown household subcommand: ${sub}.`, 'Use one of: gbrain household due, add, mark, list or replace.', { code: 'unknown_command' });
+    throw usageError(`Unknown household subcommand: ${sub}.`, 'Use one of: gbrain household due, add, mark, list, replace or template.', { code: 'unknown_command' });
   } catch (e) {
     exitCliError(e, 'household', { json });
   }

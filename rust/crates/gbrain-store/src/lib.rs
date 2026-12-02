@@ -8,7 +8,11 @@
 //! This crate has no JavaScript types. `gbrain-napi` turns each `Store` method into an async
 //! addon method and each `StoreError::code` into a JavaScript `Error.code`.
 
+// Staged: code that later parts of the engine call is not called yet; removed once they land.
+#![allow(dead_code)]
+
 mod access_flag;
+mod access_key_split;
 pub mod access_member_links;
 pub mod access_members;
 pub mod access_migrations;
@@ -17,16 +21,21 @@ pub mod access_rules;
 mod cascade;
 pub mod chunks;
 pub mod cli_reads;
+pub mod commit_profile;
 pub mod config;
 pub mod env;
 pub mod error;
+#[cfg(test)]
+mod fingerprint_fixture;
 #[cfg(feature = "fjall")]
 pub mod fjall_kv;
 pub mod format;
 pub mod journal;
 pub(crate) mod jsonb;
+pub(crate) mod keyed_index;
 pub mod keys;
 pub mod kv;
+pub(crate) mod legacy_postings;
 pub mod links;
 pub mod occ_kv;
 mod owner_only;
@@ -38,6 +47,7 @@ mod page_withdrawals;
 pub mod pages;
 pub mod read_shared;
 pub mod redb_kv;
+pub mod retrieval_feedback;
 pub mod search;
 pub mod seed;
 pub mod shared_skill_catalog;
@@ -45,6 +55,7 @@ pub mod shared_skill_members;
 pub mod shared_skill_publication;
 pub mod snapshot;
 pub mod sources;
+pub mod swap_fence;
 #[cfg(test)]
 mod test_support;
 pub mod timeline;
@@ -71,11 +82,13 @@ pub mod extraction;
 pub mod facts;
 pub mod field_usage;
 pub mod generations;
+pub mod guest_sources;
 pub mod identity_auto;
 pub mod identity_reviews;
 pub mod import_members;
 pub mod jobs;
 pub mod keyword;
+pub mod label_door;
 pub mod large_page;
 pub mod link_queries;
 pub mod memory_mutation_reads;
@@ -97,9 +110,12 @@ pub mod repair_failed_writes;
 pub mod repair_fence_scans;
 pub mod repair_plan_scans;
 pub mod repair_scans;
+pub mod repair_secret_spans;
 pub mod repair_versions;
+pub mod restore;
 pub mod salience;
 pub mod schema_detect;
+pub mod secret_store;
 pub mod session_state;
 pub mod source_cr_mode;
 pub mod stats;
@@ -112,22 +128,24 @@ pub mod trust;
 pub mod vectors;
 pub mod verify;
 mod version_prune;
+pub mod volunteer_events;
 pub mod wanted_links;
 pub mod write_attribution;
 pub mod write_guards;
 pub mod write_misc;
 mod write_receipt;
+pub(crate) mod write_scope;
 pub mod write_trust;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use crate::env::{Env, SystemEnv};
 pub use crate::error::{Result, StoreError};
-pub use crate::format::{FORMAT_VERSION, FORMAT_VERSIONS, FormatRecord};
+pub use crate::format::{FORMAT_VERSION, FORMAT_VERSIONS, FormatRecord, SEEDED_FORMAT_VERSION};
 pub use crate::kv::{FileBackend, Kv, KvRead, KvWrite};
 
 /// The TypeScript schema version a fresh brain reports as `getConfig('version')`
@@ -160,6 +178,15 @@ pub struct OpenOptions {
     /// brain records the write gate's scan baseline under it, as migration v227 does on the SQL engines;
     /// `None` records it under `DEFAULT_WRITE_GATE_DETECTOR_VERSION`.
     pub write_gate_detector_version: Option<u32>,
+    /// Leave the format number of a store that holds a seed record as the store has it, instead of moving it to
+    /// `format::SEEDED_FORMAT_VERSION` (`seed::mark_seeded_at_open`). For the seed that resumes a partial store: it
+    /// checks that the build and the schema match the ones that started the seed before it writes a row, and a build
+    /// that refuses the resume must leave a store the build that started the seed still opens. The seed's first write
+    /// to the store moves it (`seed::claim`, the follow writers), so no row of this build is stored at the native number.
+    pub keep_seed_format: bool,
+    /// False: the directory must already hold a brain (its record file); `open_dir` creates no file or folder
+    /// and refuses with `store_missing` otherwise, also when the store moves away during the open. True (the default) creates a missing brain, as before.
+    pub create_missing: bool,
 }
 
 impl Default for OpenOptions {
@@ -173,6 +200,8 @@ impl Default for OpenOptions {
             keyword_index_builder: true,
             initial_config: Vec::new(),
             write_gate_detector_version: None,
+            keep_seed_format: false,
+            create_missing: true,
         }
     }
 }
@@ -201,7 +230,9 @@ pub struct Store {
     pub(crate) vectors: vectors::VectorCache,
     /// The write trust context: the transaction-local trust settings (`write_trust.rs`).
     pub(crate) write_context: write_trust::WriteContextSlot,
-    info: StoreInfo,
+    /// What `open` told the caller. Shared with the store's views; a restore that rotates the brain id
+    /// updates it, so the open handle never reports the id the restore replaced.
+    info: Arc<Mutex<StoreInfo>>,
     /// The open transaction this store runs on (`transactions.rs`); `None` for the brain's own
     /// store, whose writes each commit on their own.
     pub(crate) bound: Option<Arc<transactions::Transaction>>,
@@ -213,15 +244,33 @@ pub struct Store {
     /// True when the open-time scan could not store the member-access flag and this process reads
     /// it as `'1'` (`access_flag::scan_at_open`).
     pub(crate) flag_assumed: bool,
+    /// A read-only open met an older native store it could not mark: every read of this handle sees the brain as held
+    /// (`owner_only_marks::mark_native_at_open`, `AssumedHeldRead`).
+    pub(crate) held_assumed: bool,
+    /// A read-only open met a store an older build followed after this build seeded it and could not record that: every
+    /// read of this handle sees the mirror marker as `owner_only_marks::MIRROR_DROPPED` (`DroppedMirrorRead`).
+    pub(crate) mirror_dropped_assumed: bool,
     /// The brain directory, when the store was opened on one (`open_dir`, `open_dir_read_only`):
     /// the snapshot copies its `FORMAT` (`snapshot.rs`). `None` over `open_kv`.
-    dir: Option<std::path::PathBuf>,
+    pub(crate) dir: Option<PathBuf>,
+    /// The keyword pre-fold's hint (`keyword/prefold.rs`): a cache, checked at every step, that
+    /// only a store with one writer uses.
+    pub(crate) prefold: Arc<keyword::PrefoldHint>,
+    /// Whether the records have one writer (no concurrent-writer statistics), read once at open:
+    /// such a store's writes pre-fold, others fold (`keyword/prefold.rs`).
+    pub(crate) one_writer: bool,
 }
 
 /// The record file of a brain directory, with one writer or many. Only for the storage bake-off:
 /// a build with the `fjall` feature (never the addon's) keeps the records in a fjall database
 /// instead when `GBRAIN_RUST_BAKEOFF_STORE=fjall`.
-fn open_records(dir: &Path, concurrent: bool) -> Result<Arc<dyn Kv>> {
+/// The record file of `dir`; with `create` false only one that is already there (never created).
+fn open_records_as(
+    dir: &Path,
+    concurrent: bool,
+    create: bool,
+    known: &[u32],
+) -> Result<Arc<dyn Kv>> {
     #[cfg(feature = "fjall")]
     if std::env::var("GBRAIN_RUST_BAKEOFF_STORE").is_ok_and(|v| v == "fjall") {
         let kv = fjall_kv::FjallKv::open_dir(&dir.join("records.fjall"))?;
@@ -231,12 +280,37 @@ fn open_records(dir: &Path, concurrent: bool) -> Result<Arc<dyn Kv>> {
             Arc::new(kv)
         });
     }
-    let kv = redb_kv::RedbKv::open_path(&dir.join(format::RECORDS_FILE))?;
+    let path = dir.join(format::RECORDS_FILE);
+    let kv = if create {
+        redb_kv::RedbKv::open_path(&path)?
+    } else {
+        redb_kv::RedbKv::open_existing_path(&path)?
+    };
     Ok(if concurrent {
+        upgrade_before_occ(&kv, known)?;
         Arc::new(occ_kv::OccKv::new(kv)?)
     } else {
         Arc::new(kv)
     })
+}
+
+/// Runs a pending format upgrade on the record file itself, before the concurrent-writes layer
+/// wraps it. The upgrade is still one write transaction, but its writes go to the record file's
+/// own transaction instead of the concurrent layer's in-memory write set, which would hold every
+/// key the upgrade deletes until it commits (a format-14 upgrade over 2 million legacy postings
+/// peaked at about 1 GB that way, against about 150 MB here). A format this build does not open is
+/// left to `open_kv_in`, which refuses it.
+fn upgrade_before_occ(kv: &dyn Kv, known: &[u32]) -> Result<()> {
+    let stored: Option<StoredFormat> = get_json(&*kv.snapshot()?, &keys::meta("format"))?;
+    match stored {
+        Some(s)
+            if known.contains(&s.format_version)
+                && format::needs_native_upgrade(s.format_version) =>
+        {
+            upgrade_format(kv).map(|_| ())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// How many times `Store::write` runs a transaction that keeps losing conflicts.
@@ -250,7 +324,47 @@ pub(crate) fn get_json<T: DeserializeOwned>(read: &dyn KvRead, key: &[u8]) -> Re
 }
 
 pub(crate) fn put_json<T: Serialize>(tx: &mut dyn KvWrite, key: &[u8], value: &T) -> Result<()> {
-    tx.put(key, &serde_json::to_vec(value)?)
+    let bytes = serde_json::to_vec(value)?;
+    // `get_json` and every other reader decode with serde_json's nesting limit, so a record nested
+    // deeper than that would be stored and then read back only as `store_corrupt`. Refuse it here,
+    // before anything is written, as the caller's own input.
+    if json_depth(&bytes) > READABLE_JSON_DEPTH {
+        return Err(StoreError::invalid(format!(
+            "a value nested more than {READABLE_JSON_DEPTH} levels deep (with the record around it) cannot be stored"
+        )));
+    }
+    tx.put(key, &bytes)
+}
+
+/// The deepest nesting serde_json reads back with its default recursion limit (128 frames: a record
+/// 128 levels deep fails with "recursion limit exceeded").
+const READABLE_JSON_DEPTH: usize = 127;
+
+/// The deepest array or object nesting of serialized JSON, ignoring brackets inside strings.
+fn json_depth(bytes: &[u8]) -> usize {
+    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
 }
 
 impl Store {
@@ -265,8 +379,22 @@ impl Store {
     /// `open_dir` for a build that opens only the formats in `known`: the seam the older-build
     /// tests use (`format::check_version_in`).
     pub(crate) fn open_dir_in(dir: &Path, options: OpenOptions, known: &[u32]) -> Result<Store> {
-        fs::create_dir_all(dir)
-            .map_err(|e| StoreError::io(format!("creating {}: {e}", dir.display())))?;
+        // With `create_missing` false nothing below creates a file or folder: the directory and its
+        // record file must be there, and a store moved away mid-open is refused, not recreated.
+        if !options.create_missing && !dir.join(format::RECORDS_FILE).is_file() {
+            return Err(StoreError::new(
+                error::STORE_MISSING,
+                format!(
+                    "{} holds no brain (no {}); nothing was created",
+                    dir.display(),
+                    format::RECORDS_FILE
+                ),
+            ));
+        }
+        if options.create_missing {
+            fs::create_dir_all(dir)
+                .map_err(|e| StoreError::io(format!("creating {}: {e}", dir.display())))?;
+        }
         // FORMAT is judged before the record file is opened: a newer brain is never touched.
         let existing = format::read_in(dir, known)?;
         if existing.is_none() {
@@ -279,14 +407,24 @@ impl Store {
                 format::check_version_in(stored.format_version, known)?;
             }
         }
-        let kv = open_records(dir, options.concurrent_writes)?;
+        let kv = open_records_as(
+            dir,
+            options.concurrent_writes,
+            options.create_missing,
+            known,
+        )?;
         let mut store = Store::open_kv_in(kv, Arc::new(SystemEnv), options.clone(), known)?;
         store.dir = Some(dir.to_path_buf());
         // FORMAT follows the records: written when missing (a crash before it, or a deleted
         // file) and repaired when it is behind the records.
         let record = store.format_record(&options)?;
         match existing {
-            Some(on_disk) if on_disk.brain_id != record.brain_id => {
+            // A restore that rotated the brain id committed the record first: FORMAT still names
+            // the id the record says it rotated from, and is rebuilt from the record below.
+            Some(on_disk)
+                if on_disk.brain_id != record.brain_id
+                    && !store.rotated_from(&on_disk.brain_id)? =>
+            {
                 return Err(StoreError::new(
                     error::STORE_CORRUPT,
                     "FORMAT names a different brain than the record file",
@@ -318,7 +456,10 @@ impl Store {
         };
         let mut store = Store::open_kv_in(kv, Arc::new(SystemEnv), options, FORMAT_VERSIONS)?;
         store.dir = Some(dir.to_path_buf());
-        if existing.is_some_and(|on_disk| on_disk.brain_id != store.info.brain_id) {
+        if let Some(on_disk) = existing
+            && on_disk.brain_id != store.brain_id()
+            && !store.rotated_from(&on_disk.brain_id)?
+        {
             return Err(StoreError::new(
                 error::STORE_CORRUPT,
                 "FORMAT names a different brain than the record file",
@@ -342,14 +483,26 @@ impl Store {
         let snapshot = kv.snapshot()?;
         let stored: Option<StoredFormat> = get_json(&*snapshot, &keys::meta("format"))?;
         drop(snapshot);
+        let mut held_assumed = false;
+        let mut mirror_dropped_assumed = false;
         let (stored, created) = match stored {
             Some(stored) => {
                 format::check_version_in(stored.format_version, known)?;
-                let stored = if stored.format_version < FORMAT_VERSION {
+                // A native store below this build's format is upgraded to `FORMAT_VERSION`; a seeded store is not a step in
+                // that line (`format::SEEDED_FORMAT_VERSION`), and a native store that holds a seed record from an
+                // earlier build moves to the seeded number after the upgrade (`seed::mark_seeded_at_open`).
+                let stored = if format::needs_native_upgrade(stored.format_version) {
                     upgrade_format(&*kv)?
                 } else {
                     stored
                 };
+                let stored = if options.keep_seed_format {
+                    stored
+                } else {
+                    seed::mark_seeded_at_open(&*kv, stored)?
+                };
+                held_assumed = owner_only_marks::mark_native_at_open(&*kv)?;
+                mirror_dropped_assumed = owner_only_marks::check_mirror_at_open(&*kv)?;
                 (stored, false)
             }
             None => {
@@ -357,6 +510,7 @@ impl Store {
                     format_version: FORMAT_VERSION,
                     brain_id: env.new_uuid(),
                     created_at_us: env.now_micros(),
+                    rotated_from: None,
                 };
                 let mut tx = kv.begin_write()?;
                 // Another handle may have created the brain between the read and this write.
@@ -366,12 +520,19 @@ impl Store {
                     (raced, false)
                 } else {
                     put_json(&mut *tx, &keys::meta("format"), &fresh)?;
+                    // This build's store: its own source writers hold (`owner_only_marks::mark_native_at_open`).
+                    tx.put(
+                        &owner_only_marks::native_key(),
+                        owner_only_marks::NATIVE_VERSION,
+                    )?;
                     seed(&mut *tx, &*env, &options)?;
                     tx.commit()?;
                     (fresh, true)
                 }
             }
         };
+        // Sweep records kept before their source index existed get it.
+        page_body::purge_record::backfill_source_index(&*kv)?;
         let index = keyword::open_index(&*kv)?;
         let flag_assumed = !created && access_flag::scan_at_open(&*kv)?;
         // The schema version is the config the TypeScript migrations keep; a brain that has none
@@ -379,28 +540,32 @@ impl Store {
         let schema_version = config::read_config(&*kv.snapshot()?, "version")?
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        Ok(Store {
+        let one_writer = kv.occ_stats().is_none();
+        let store = Store {
             kv,
             env,
             vectors: vectors::VectorCache::default(),
             write_context: write_trust::WriteContextSlot::default(),
-            info: StoreInfo {
+            info: Arc::new(Mutex::new(StoreInfo {
                 brain_id: stored.brain_id,
                 format_version: stored.format_version,
                 schema_version,
                 created,
-            },
+            })),
             bound: None,
             builder: Mutex::new(None),
             runs_builder: options.keyword_index_builder,
             flag_assumed,
+            held_assumed,
+            mirror_dropped_assumed,
             dir: None,
-        })
-        .inspect(|store| {
-            if index.needs_build && store.runs_builder {
-                store.start_keyword_index_builder();
-            }
-        })
+            prefold: Arc::new(keyword::PrefoldHint::default()),
+            one_writer,
+        };
+        if index.needs_build && store.runs_builder {
+            store.start_keyword_index_builder();
+        }
+        Ok(store)
     }
 
     /// A store on the same records with no transaction and no builder: the build thread's handle.
@@ -410,13 +575,24 @@ impl Store {
             env: self.env.clone(),
             vectors: vectors::VectorCache::default(),
             write_context: write_trust::WriteContextSlot::default(),
-            info: self.info.clone(),
+            info: Arc::clone(&self.info),
             bound: None,
             builder: Mutex::new(None),
             runs_builder: false,
             flag_assumed: self.flag_assumed,
+            held_assumed: self.held_assumed,
+            mirror_dropped_assumed: self.mirror_dropped_assumed,
             dir: self.dir.clone(),
+            prefold: Arc::new(keyword::PrefoldHint::default()),
+            one_writer: self.one_writer,
         }
+    }
+
+    /// Whether the format record says this brain's id was rotated away from `id` (a restore gave
+    /// it a fresh one and `FORMAT` has not caught up yet).
+    fn rotated_from(&self, id: &str) -> Result<bool> {
+        let stored: Option<StoredFormat> = get_json(&*self.kv.snapshot()?, &keys::meta("format"))?;
+        Ok(stored.is_some_and(|s| s.rotated_from.as_deref() == Some(id)))
     }
 
     /// Starts the background build unless one is running on this store.
@@ -478,21 +654,40 @@ impl Store {
             // The write trust context belongs to the transaction's handle, not the shared store: it
             // starts empty and ends with the handle (`write_trust.rs`, "Lifetime").
             write_context: write_trust::WriteContextSlot::default(),
-            info: self.info.clone(),
+            info: Arc::clone(&self.info),
             bound: Some(tx),
             builder: Mutex::new(None),
             runs_builder: false,
             flag_assumed: self.flag_assumed,
+            held_assumed: self.held_assumed,
+            mirror_dropped_assumed: self.mirror_dropped_assumed,
             dir: self.dir.clone(),
+            // One hint for the brain's writes, in a transaction or not: the walk goes on where
+            // the last step left it (`keyword/prefold.rs`).
+            prefold: Arc::clone(&self.prefold),
+            one_writer: self.one_writer,
         }
     }
 
-    pub fn info(&self) -> &StoreInfo {
-        &self.info
+    pub fn info(&self) -> StoreInfo {
+        self.info.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn brain_id(&self) -> &str {
-        &self.info.brain_id
+    pub fn brain_id(&self) -> String {
+        self.info().brain_id
+    }
+
+    /// A seed call moved the committed store to the seeded-store number (`seed::publish_seeded_format`).
+    pub(crate) fn set_format_version(&self, version: u32) {
+        self.info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .format_version = version;
+    }
+
+    /// A restore gave the committed store a fresh brain id (`restore_quarantine`).
+    pub(crate) fn set_brain_id(&self, id: &str) {
+        self.info.lock().unwrap_or_else(|e| e.into_inner()).brain_id = id.to_string();
     }
 
     /// The commit sequence of the latest commit.
@@ -519,8 +714,22 @@ impl Store {
         };
         // A process whose open-time scan could not store the member-access flag reads it as '1'
         // everywhere, the privacy policies' own reads of it included (`access_flag.rs`).
-        Ok(if self.flag_assumed {
+        let read = if self.flag_assumed {
             access_flag::AssumedFlagRead::wrap(read)
+        } else {
+            read
+        };
+        // A read-only open of an older native store could not record the owner-only hold: this handle reads it as held
+        // (`owner_only_marks::mark_native_at_open`).
+        let read = if self.held_assumed {
+            owner_only_marks::AssumedHeldRead::wrap(read)
+        } else {
+            read
+        };
+        // A read-only open of a store an older build followed could not record it: this handle reads the marker it
+        // would have written (`owner_only_marks::check_mirror_at_open`).
+        Ok(if self.mirror_dropped_assumed {
+            owner_only_marks::DroppedMirrorRead::wrap(read)
         } else {
             read
         })
@@ -571,8 +780,34 @@ impl Store {
             // A bound store's env is the transaction's clock (`transactions.rs`, "Time").
             let _clock = crate::env::transaction_clock::open(self.env.clone());
             let _trust = crate::write_trust::stamp_context::open(stamp_trust()?);
-            return tx.statement(|w| write_chain(w, &mut f));
+            // On one writer a statement stages and steps as a write of its own does, under the
+            // hint it shares with the store that opened the transaction (`keyword/prefold.rs`).
+            // A rollback that takes the statement back takes its step's cursor record back with
+            // it. Concurrent writers fold as before.
+            let one_writer = self.one_writer;
+            let ticket = self.prefold.ticket();
+            let upkeep = if one_writer {
+                keyword::Upkeep::Prefold {
+                    hint: &self.prefold,
+                    ticket,
+                }
+            } else {
+                keyword::Upkeep::Fold
+            };
+            let out = tx.statement(|w| {
+                // Each statement reads the scope and the lease fences again.
+                let scope = self.write_context.scope(|| self.env.now_micros());
+                write_chain(w, &scope, upkeep, &mut f)
+            });
+            if one_writer {
+                match &out {
+                    Ok(_) => self.prefold.publish(ticket),
+                    Err(_) => self.prefold.reset(),
+                }
+            }
+            return out;
         }
+        let one_writer = self.one_writer;
         let mut locked: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
         let mut attempt = 0u32;
         loop {
@@ -581,14 +816,34 @@ impl Store {
             } else {
                 self.kv.begin_write_locked(&locked)?
             };
+            let ticket = self.prefold.ticket();
+            let upkeep = if one_writer {
+                keyword::Upkeep::Prefold {
+                    hint: &self.prefold,
+                    ticket,
+                }
+            } else {
+                keyword::Upkeep::Fold
+            };
             let outcome = {
                 let _clock = crate::env::transaction_clock::open(self.env.clone());
                 let _trust = crate::write_trust::stamp_context::open(stamp_trust()?);
-                match write_chain(&mut *tx, &mut f) {
-                    Ok(value) => tx.commit().map(|_| value),
+                let body = std::time::Instant::now();
+                // Each attempt reads the scope and the lease fences again.
+                let scope = self.write_context.scope(|| self.env.now_micros());
+                match write_chain(&mut *tx, &scope, upkeep, &mut f) {
+                    Ok(value) => {
+                        commit_profile::note_write_body(body);
+                        tx.commit().map(|_| value)
+                    }
                     Err(e) => Err(e),
                 }
             };
+            // The pre-fold's cursor moves only with a kept commit; any failure forgets the hint.
+            match &outcome {
+                Ok(_) => self.prefold.publish(ticket),
+                Err(_) => self.prefold.reset(),
+            }
             match outcome {
                 Err(e) if e.code == error::WRITE_CONFLICT => {
                     attempt += 1;
@@ -608,12 +863,13 @@ impl Store {
     }
 
     fn format_record(&self, options: &OpenOptions) -> Result<FormatRecord> {
+        let info = self.info();
         Ok(FormatRecord {
-            format_version: self.info.format_version,
+            format_version: info.format_version,
             engine_abi: options.engine_abi,
             catalog_version: options.catalog_version,
-            schema_version: self.info.schema_version,
-            brain_id: self.info.brain_id.clone(),
+            schema_version: info.schema_version,
+            brain_id: info.brain_id,
             created_by: options.created_by.clone(),
         })
     }
@@ -621,17 +877,31 @@ impl Store {
 
 /// Runs `f` on the store's write handle chain over `inner`: every `Store::write` run (one OCC
 /// attempt, or one bound statement) goes through it, and it ends the run's handle work before
-/// the run is kept. Today the chain is `keyword::IndexingWriter(access_flag::FlaggingWriter(inner))`; a
-/// wrapper added later goes inside it (`IndexingWriter(FlaggingWriter(OtherWriter(inner)))`), and each wrapper forwards the special
-/// `KvWrite` primitives (`allocate`, `raise_counter`, `add_i64`, `counter_below`).
+/// the run is kept. Today the chain is
+/// `keyword::IndexingWriter(write_scope::ScopeGuardWriter(access_flag::FlaggingWriter(keyed_index::KeyedWriter(inner))))`;
+/// the scope guard checks every guarded row change the run makes against `scope` (`write_scope.rs`)
+/// and writes nothing of its own. A wrapper added later
+/// goes inside the flagging writer, and each wrapper forwards the special `KvWrite` primitives (`allocate`,
+/// `raise_counter`, `add_i64`, `counter_below`). The keyed writer flushes last, after the keyword postings, so it
+/// sees every record the run wrote.
 fn write_chain<T>(
     inner: &mut dyn KvWrite,
+    scope: &write_scope::WriteScope,
+    upkeep: keyword::Upkeep<'_>,
     f: &mut impl FnMut(&mut dyn KvWrite) -> Result<T>,
 ) -> Result<T> {
-    let mut flagging = access_flag::FlaggingWriter(inner);
-    let mut indexing = keyword::IndexingWriter::new(&mut flagging);
-    let value = f(&mut indexing)?;
-    indexing.flush()?;
+    // The engine swap's fence, read on this run's own transaction so the read joins its read set.
+    swap_fence::check(&*inner)?;
+    let mut keyed = keyed_index::KeyedWriter::new(inner);
+    let value = {
+        let mut flagging = access_flag::FlaggingWriter(&mut keyed);
+        let mut guard = write_scope::ScopeGuardWriter::new(&mut flagging, scope);
+        let mut indexing = keyword::IndexingWriter::new(&mut guard, upkeep);
+        let value = f(&mut indexing)?;
+        indexing.flush()?;
+        value
+    };
+    keyed.flush()?;
     Ok(value)
 }
 
@@ -641,6 +911,10 @@ pub(crate) struct StoredFormat {
     pub format_version: u32,
     pub brain_id: String,
     pub created_at_us: i64,
+    /// Set by a restore that gave the brain a fresh id: the id it had before. `FORMAT` is rebuilt
+    /// from this record, so one that still names this id is stale, not another brain's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated_from: Option<String>,
 }
 
 /// The config key of the write gate's scan baseline (TypeScript `WRITE_GATE_SCAN_BASELINE_KEY`).
@@ -656,14 +930,29 @@ pub const DEFAULT_WRITE_GATE_DETECTOR_VERSION: u32 = 2;
 /// (`format.rs`); an upgrade from format 3 or older starts an empty, incomplete keyword index
 /// (`keyword/index_build.rs`), 4 to 5 rewrites nothing (a take stored before its trust tier
 /// reads `unknown`), so a format-4 brain keeps its postings, and 5 to 6 carries over the records
-/// the v0.60.766.0 addon's shadow seed kept in other shapes (`seed/format_5.rs`). The format record is re-read inside the transaction:
-/// another handle on the same records may have upgraded the brain first.
+/// the v0.60.766.0 addon's shadow seed kept in other shapes (`seed/format_5.rs`), 6 to 7 moves the
+/// loop mutes off the take purge prefix (`facts/key_split.rs`), 7 to 8 moves the shared-skill
+/// token secret off the member links' prefix (`access_key_split.rs`), 8 or 9 to 12 builds the keyed
+/// lookups (`keyed_index.rs`), 12 to 13 writes nothing (a brain before 13 has no pending keyword
+/// record, `keyword/pending.rs`), 13 or older to 14 deletes the legacy word postings
+/// (`legacy_postings.rs`) and 14 to 20 writes nothing (a brain before 20 has no pre-folded
+/// keyword key, `keyword/prefold.rs`). The format record is re-read inside the transaction:
+/// another handle on the same records may have upgraded the brain first. A seeded store (`SEEDED_FORMAT_VERSION`) is
+/// not upgraded: the seed moves a store to that number (`seed::mark_seeded_at_open`) after its native upgrade.
 fn upgrade_format(kv: &dyn Kv) -> Result<StoredFormat> {
+    upgrade_format_to(kv, FORMAT_VERSION)
+}
+
+/// [`upgrade_format`] to `target`, the format it stamps. Each step runs only for a brain older
+/// than the format that introduced it, never because the brain is older than `target`, so a later
+/// format's upgrade does not run an earlier format's step again. Tests pass a `target` above
+/// `FORMAT_VERSION` to act as the next build.
+fn upgrade_format_to(kv: &dyn Kv, target: u32) -> Result<StoredFormat> {
     let mut tx = kv.begin_write_exclusive()?;
     let mut stored: StoredFormat = get_json(&*tx, &keys::meta("format"))?
         .ok_or_else(|| StoreError::new(error::STORE_CORRUPT, "the format record went missing"))?;
     format::check_version(stored.format_version)?;
-    if stored.format_version >= FORMAT_VERSION {
+    if format::is_seeded(stored.format_version) || stored.format_version >= target {
         return Ok(stored);
     }
     if stored.format_version == 1 {
@@ -708,8 +997,42 @@ fn upgrade_format(kv: &dyn Kv) -> Result<StoredFormat> {
             )
         })?;
     }
-    stored.format_version = FORMAT_VERSION;
+    // Format 8: the shared-skill token secret leaves the member links' `x 0x04` prefix for `x 0x0d`,
+    // or the brain is refused naming the record that is neither.
+    if stored.format_version <= 7 {
+        let from = stored.format_version;
+        access_key_split::split_token_secret_from_member_links(&mut *tx).map_err(|e| {
+            carry_over_failure(
+                e,
+                format!("store format {from} was not upgraded: sorting its token secret from its member links failed"),
+                format!(
+                    "this brain (store format {from}) holds a record this build cannot sort into the access member links or the shared-skill token secret"
+                ),
+            )
+        })?;
+    }
+    // Format 9 built the keyed lookups (`keyed_index.rs`); format 12 added the updated-order
+    // entry (`keyed_index::REBUILT_AT_FORMAT`). Both are built from the records, after every step above has left them in
+    // this build's shapes: every keyed entry is dropped and rewritten in this one transaction.
+    if stored.format_version < keyed_index::REBUILT_AT_FORMAT {
+        keyed_index::rebuild(&mut *tx)?;
+    }
+    // The legacy word postings are gone (`legacy_postings.rs`), deleted in this one transaction,
+    // for a brain older than the format that dropped them.
+    if stored.format_version < legacy_postings::DROPPED_AT_FORMAT {
+        legacy_postings::delete_all(&mut *tx)?;
+    }
+    // Format 20 lets the pre-fold (`keyword/prefold.rs`) write a pending document's posting keys
+    // ahead of its forward record. A brain before 20 has no such key, so the step writes nothing:
+    // only the number moves, and a build that stops at 14 refuses the brain.
+    stored.format_version = target;
     put_json(&mut *tx, &keys::meta("format"), &stored)?;
+    // A store an earlier build seeded (it holds a seed record) moves to the seeded number in this same transaction,
+    // so no commit leaves it at the native number, where a build of the native line would open it and read it
+    // without its row marks. This holds for an open that keeps the seed's number too: the upgrade has already
+    // changed that number, so no build that opened the store before can open it now.
+    seed::set_seeded_format_if_seeded(&mut *tx)?;
+    let stored = get_json(&*tx, &keys::meta("format"))?.unwrap_or(stored);
     tx.commit()?;
     Ok(stored)
 }
@@ -1085,6 +1408,56 @@ mod older_build_tests {
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
+    /// An open that must find its brain refuses an empty or missing directory and creates nothing; the default still
+    /// creates one.
+    #[test]
+    fn an_open_without_create_missing_refuses_a_directory_without_a_brain_and_creates_nothing() {
+        let root = fresh_dir("create-missing");
+        let missing = root.join("gone");
+        let options = || OpenOptions {
+            create_missing: false,
+            keyword_index_builder: false,
+            ..OpenOptions::default()
+        };
+        let err = Store::open_dir(&missing, options()).err().unwrap();
+        assert_eq!(err.code, error::STORE_MISSING);
+        assert!(!missing.exists(), "the refused open created the directory");
+        fs::create_dir_all(&missing).unwrap();
+        assert_eq!(
+            Store::open_dir(&missing, options()).err().unwrap().code,
+            error::STORE_MISSING
+        );
+        assert_eq!(
+            fs::read_dir(&missing).unwrap().count(),
+            0,
+            "the refused open wrote into the folder"
+        );
+        // A FORMAT file without the record file is no brain either; the open writes nothing.
+        fs::write(missing.join(format::FORMAT_FILE), b"{}").unwrap();
+        assert_eq!(
+            Store::open_dir(&missing, options()).err().unwrap().code,
+            error::STORE_MISSING
+        );
+        assert!(
+            !missing.join(format::RECORDS_FILE).exists(),
+            "the refused open created the record file"
+        );
+        fs::remove_file(missing.join(format::FORMAT_FILE)).unwrap();
+        // The default creates it, and then an open that must find it does.
+        drop(
+            Store::open_dir(
+                &missing,
+                OpenOptions {
+                    keyword_index_builder: false,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        drop(Store::open_dir(&missing, options()).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn every_build_refuses_the_next_format_and_changes_no_byte() {
         for n in 1..=FORMAT_VERSION {
@@ -1095,10 +1468,24 @@ mod older_build_tests {
             assert_refused(&dir, &known, n + 1);
             let _ = fs::remove_dir_all(dir.parent().unwrap());
         }
-        // This build's own list is the case above with n = FORMAT_VERSION.
-        assert_eq!(
-            FORMAT_VERSIONS,
-            (1..=FORMAT_VERSION).collect::<Vec<_>>().as_slice()
-        );
+        // This build's own list: every format from 1 to 9, then 12, 13, 14, the seeded-store number and its own
+        // (formats 10, 11 and 15 to 18 belong to other lanes and are not opened; 19 is the seeded-store number,
+        // `format::SEEDED_FORMAT_VERSION`, which no build of the native line knows).
+        let mut own: Vec<u32> = (1..=9).collect();
+        own.extend([12, 13, 14, format::SEEDED_FORMAT_VERSION, FORMAT_VERSION]);
+        assert_eq!(FORMAT_VERSIONS, own.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod json_depth_tests {
+    use super::json_depth;
+
+    #[test]
+    fn brackets_inside_strings_and_escaped_quotes_do_not_count() {
+        assert_eq!(json_depth(br#"1"#), 0);
+        assert_eq!(json_depth(br#"{"a":[1,{"b":[]}]}"#), 4);
+        assert_eq!(json_depth(br#"{"a":"[[[{{{","b":"\"[["}"#), 1);
+        assert_eq!(json_depth(br#"["\\",[[]]]"#), 3);
     }
 }

@@ -22,9 +22,11 @@ import { ownerMemberId } from '../access/owner.ts';
 import { opError } from '../ops/contract.ts';
 import { memberIdentity } from '../access/members.ts';
 import { remoteTargetHidden } from '../persistence/page-visibility.ts';
-import { accountNumberFields, HOUSEHOLD_KINDS, HOUSEHOLD_ROLES, HOUSEHOLD_STATUSES, HOUSEHOLD_TRANSITIONS, HOUSEHOLD_TYPE, looksLikeAccountNumber, type HouseholdKind, type HouseholdStatus } from './record.ts';
+import { assertTeamPlacement } from './team.ts';
+import { accountNumberFields, HOUSEHOLD_KINDS, HOUSEHOLD_ROLES, HOUSEHOLD_STATUSES, HOUSEHOLD_TRANSITIONS, HOUSEHOLD_TYPE, looksLikeAccountNumber, type HouseholdKind, type HouseholdRecord, type HouseholdStatus } from './record.ts';
 
-export type HouseholdAudience = 'adults' | 'shared';
+/** team: one team's records (audience: team, team: <group id>), read by the owner and that group. */
+export type HouseholdAudience = 'adults' | 'shared' | 'team';
 export type SubjectClass = 'child' | 'not_child' | 'unclassified';
 
 /** Template-namespaced groups (H2 creates them), so a brain's existing groups are never reused or widened. */
@@ -38,37 +40,47 @@ export const PLACEMENT: Readonly<Record<HouseholdKind, { folder: string; audienc
   appointment: { folder: 'household/appointments/', audience: 'shared' },
   birthday: { folder: 'household/birthdays/', audience: 'shared' },
   deadline: { folder: 'household/deadlines/', audience: 'shared', school_folder: 'household/school/' },
+  renewal: { folder: 'household/money/renewal/', audience: 'adults' },
 };
 
 export const kidsFolder = (kind: HouseholdKind): string => `household/kids/${kind}/`;
+/** A team record's folder: namespaced by its group, so the same title in two teams is two pages. */
+export const teamFolder = (team: string, kind: HouseholdKind): string => `team/${team}/due/${kind}/`;
 
 export interface PlacementDecision {
   folder: string;
   audience: HouseholdAudience;
   /** Why the audience is what it is. */
-  basis: 'kind' | 'child_subject' | 'unclassified_subject' | 'requested' | 'unknown_kind';
+  basis: 'kind' | 'child_subject' | 'unclassified_subject' | 'requested' | 'unknown_kind' | 'team';
+  /** The team of a team record (audience team). */
+  team?: string;
 }
 
-/** Where a record goes and who reads it. Pure: the caller resolves its subjects' classes. */
-export function placeRecord(input: { kind: unknown; school?: boolean; subjects: readonly SubjectClass[]; requested?: unknown }): PlacementDecision {
+/**
+ * Where a record goes and who reads it. Pure: the caller resolves its subjects' classes. A team record (requested
+ * team, with its team) goes under its team's folder unless a subject is a child, which still keeps it to adults; a
+ * team's subjects are often companies, so an unclassified subject does not narrow a team record.
+ */
+export function placeRecord(input: { kind: unknown; school?: boolean; subjects: readonly SubjectClass[]; requested?: unknown; team?: string | null }): PlacementDecision {
   const kind = input.kind as HouseholdKind;
   if (!HOUSEHOLD_KINDS.includes(kind)) return { folder: 'household/', audience: 'adults', basis: 'unknown_kind' };
   const row = PLACEMENT[kind];
   const folder = kind === 'deadline' && input.school && row.school_folder ? row.school_folder : row.folder;
   if (input.subjects.includes('child')) return { folder: kidsFolder(kind), audience: 'adults', basis: 'child_subject' };
+  if (input.requested === 'team' && input.team) return { folder: teamFolder(input.team, kind), audience: 'team', basis: 'team', team: input.team };
   if (input.subjects.includes('unclassified')) return { folder, audience: 'adults', basis: 'unclassified_subject' };
   if (row.audience === 'shared' && input.requested === 'adults') return { folder, audience: 'adults', basis: 'requested' };
   return { folder, audience: row.audience, basis: 'kind' };
 }
 
-/** The readers an audience names: the owner (when one is set) and the audience's household groups. */
-export function audienceReaders(audience: HouseholdAudience, owner: string | null): string[] {
-  const groups = audience === 'adults' ? [HOUSEHOLD_GROUPS.adults] : Object.values(HOUSEHOLD_GROUPS);
+/** The readers an audience names: the owner (when one is set) and the audience's household groups, or the team's group. */
+export function audienceReaders(audience: HouseholdAudience, owner: string | null, team?: string | null): string[] {
+  const groups = audience === 'team' ? (team ? [team] : [HOUSEHOLD_GROUPS.adults]) : audience === 'adults' ? [HOUSEHOLD_GROUPS.adults] : Object.values(HOUSEHOLD_GROUPS);
   return [...(owner ? [`member:${owner}`] : []), ...groups.map(g => `group:${g}`)].sort();
 }
 
-/** The folder rules H2 generates from the table: every folder with the readers of its audience. */
-export function placementFolderRules(owner: string | null): Array<{ prefix: string; readable_by: string[] }> {
+/** The folder rules H2 generates from the table: every folder with the readers of its audience, and each team's folder with the owner and its group. */
+export function placementFolderRules(owner: string | null, teams: readonly string[] = []): Array<{ prefix: string; readable_by: string[] }> {
   const rows = new Map<string, HouseholdAudience>();
   for (const kind of HOUSEHOLD_KINDS) {
     const row = PLACEMENT[kind];
@@ -76,7 +88,9 @@ export function placementFolderRules(owner: string | null): Array<{ prefix: stri
     if (row.school_folder) rows.set(row.school_folder, row.audience);
     rows.set(kidsFolder(kind), 'adults');
   }
-  return [...rows].sort(([a], [b]) => a.localeCompare(b)).map(([prefix, audience]) => ({ prefix, readable_by: audienceReaders(audience, owner) }));
+  const rules = [...rows].map(([prefix, audience]) => ({ prefix, readable_by: audienceReaders(audience, owner) }));
+  for (const team of new Set(teams)) rules.push({ prefix: `team/${team}/due/`, readable_by: audienceReaders('team', owner, team) });
+  return rules.sort((a, b) => a.prefix.localeCompare(b.prefix));
 }
 
 /** The class of each subject slug, read from its live page in the record's own source (trusted internal read). */
@@ -117,7 +131,7 @@ export async function sharedRecordsAbout(engine: Pick<BrainEngine, 'listPages' |
 export async function readersWiderThanTable(engine: Pick<BrainEngine, 'executeRaw' | 'getConfig'>): Promise<(frontmatter: Record<string, unknown>, audience: HouseholdAudience) => Promise<boolean>> {
   if ((await brainServes(engine as BrainEngine)).serves !== 'several') return async () => false;
   const owner = await ownerMemberId(engine);
-  return (frontmatter, audience) => readersWiden(engine, readerList(frontmatter.readable_by), tableReaders(audience, owner));
+  return (frontmatter, audience) => readersWiden(engine, readerList(frontmatter.readable_by), tableReaders(audience, owner, teamOf(frontmatter)));
 }
 
 async function recordsAbout(engine: Pick<BrainEngine, 'listPages'>, sourceId: string, slug: string) {
@@ -127,7 +141,12 @@ async function recordsAbout(engine: Pick<BrainEngine, 'listPages'>, sourceId: st
 
 /** A record kept to adults only by its subjects (not by its kind or its own audience), which a not_child subject would widen. */
 function heldBySubject(fm: Record<string, unknown> | null | undefined): boolean {
-  return fm?.household_audience === 'adults' && fm.audience !== 'adults' && PLACEMENT[fm.kind as HouseholdKind]?.audience === 'shared';
+  return fm?.household_audience === 'adults' && fm.audience !== 'adults' && (fm.audience === 'team' || PLACEMENT[fm.kind as HouseholdKind]?.audience === 'shared');
+}
+
+/** The team a record's frontmatter names (with audience: team), lower-cased, or null. */
+export function teamOf(fm: Record<string, unknown> | null | undefined): string | null {
+  return fm?.audience === 'team' && typeof fm.team === 'string' && fm.team.trim() ? fm.team.trim().toLowerCase() : null;
 }
 
 /** A record's about[] as lower-case slugs (a scalar or a list; anything else is none). */
@@ -146,8 +165,8 @@ function readerList(value: unknown): string[] | null {
 const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 /** The readers the table writes for an audience, as stored on the page. */
-function tableReaders(audience: HouseholdAudience, owner: string | null): string[] {
-  return audienceReaders(audience, owner).map(p => p.startsWith('member:') ? p.slice(7) : p).sort();
+function tableReaders(audience: HouseholdAudience, owner: string | null, team?: string | null): string[] {
+  return audienceReaders(audience, owner, team).map(p => p.startsWith('member:') ? p.slice(7) : p).sort();
 }
 
 /** True when `entry` is in `readers`, or is a member of a group `readers` names. */
@@ -200,13 +219,17 @@ export async function placeHouseholdFrontmatter(engine: Pick<BrainEngine, 'execu
   assertHouseholdTransition(previous, frontmatter, previous?.slug ?? 'this page');
   refuseAccountNumbers(recordAccountNumbers(frontmatter, body));
   const about = aboutOf(frontmatter.about);
+  const sameTeam = !!previous?.frontmatter && !previous.deleted_at && teamOf(previous.frontmatter) === teamOf(frontmatter);
+  const team = frontmatter.audience !== 'team' ? null : sameTeam ? teamOf(frontmatter) : await assertTeamPlacement(engine, frontmatter.team);
+  if (team) frontmatter.team = team;
   const classes = await classifySubjects(engine, sourceId, about);
-  const decision = placeRecord({ kind: frontmatter.kind, school: tags.map(t => t.toLowerCase()).includes('school'), subjects: [...classes.values()], requested: frontmatter.audience });
+  const decision = placeRecord({ kind: frontmatter.kind, school: tags.map(t => t.toLowerCase()).includes('school'), subjects: [...classes.values()], requested: frontmatter.audience, team });
   frontmatter.household_audience = decision.audience;
   const owner = await ownerMemberId(engine);
-  const table = await placedReaders(engine, decision.audience);
+  const table = await placedReaders(engine, decision.audience, decision.team);
   const written = readerList(frontmatter.readable_by);
-  const authored = written && !(['adults', 'shared'] as const).some(a => sameList(written, tableReaders(a, owner))) ? written : null;
+  const serverWritten = (list: string[]) => (['adults', 'shared'] as const).some(a => sameList(list, tableReaders(a, owner))) || (!!team && sameList(list, tableReaders('team', owner, team)));
+  const authored = written && !serverWritten(written) ? written : null;
   if (!authored) {
     if (table) frontmatter.readable_by = table;
     else delete frontmatter.readable_by;
@@ -215,14 +238,37 @@ export async function placeHouseholdFrontmatter(engine: Pick<BrainEngine, 'execu
   if (!table) { frontmatter.readable_by = authored; return decision; }
   const kept: string[] = [];
   for (const entry of authored) if (await readerCovered(engine, entry, table)) kept.push(entry);
-  frontmatter.readable_by = kept.length ? kept : owner ? [owner] : [`group:${HOUSEHOLD_GROUPS.adults}`];
+  frontmatter.readable_by = kept.length ? kept : owner ? [owner] : team ? table : [`group:${HOUSEHOLD_GROUPS.adults}`];
   return decision;
 }
 
+/**
+ * Records whose stored audience or readers are wider than the placement table now says (a subject became a child, or
+ * lost its classification, after the record's last write; or the record was written with no reader list while the brain
+ * served one person, and it now serves several). Remote reads (household_due, at_risk, the at_risk digest) leave them
+ * out until `gbrain household replace` rewrites them, so a reclassification never leaks through a stale readers list.
+ */
+export async function stalePlacements(engine: Pick<BrainEngine, 'executeRaw' | 'getConfig' | 'getPage'>, records: readonly HouseholdRecord[],
+  stored: ReadonlyMap<string, Record<string, unknown> | null | undefined>): Promise<string[]> {
+  const out: string[] = [];
+  const bySource = new Map<string, HouseholdRecord[]>();
+  const wider = await readersWiderThanTable(engine);
+  for (const r of records) bySource.set(r.source_id, [...(bySource.get(r.source_id) ?? []), r]);
+  for (const [sourceId, list] of bySource) {
+    const classes = await classifySubjects(engine, sourceId, [...new Set(list.flatMap(r => r.about))]);
+    for (const r of list) {
+      const fm = stored.get(`${r.source_id}:${r.slug}`) ?? {};
+      const decision = placeRecord({ kind: r.kind, school: r.tags.includes('school'), subjects: r.about.map(s => classes.get(s) ?? 'unclassified'), requested: fm.audience, team: r.team });
+      if ((decision.audience === 'adults' && fm.household_audience !== 'adults') || await wider(fm, decision.audience)) out.push(`${r.source_id}:${r.slug}`);
+    }
+  }
+  return out;
+}
+
 /** The readers the placement table gives an audience on a brain that serves several people; null on a brain that serves one. */
-export async function placedReaders(engine: Pick<BrainEngine, 'executeRaw' | 'getConfig'>, audience: HouseholdAudience): Promise<string[] | null> {
+export async function placedReaders(engine: Pick<BrainEngine, 'executeRaw' | 'getConfig'>, audience: HouseholdAudience, team?: string | null): Promise<string[] | null> {
   const [serves, owner] = await Promise.all([brainServes(engine as BrainEngine), ownerMemberId(engine)]);
-  return serves.serves === 'several' ? tableReaders(audience, owner) : null;
+  return serves.serves === 'several' ? tableReaders(audience, owner, team) : null;
 }
 
 /** True when some reader in `next` (null: everyone) is not covered by `before` (null: everyone). */
@@ -246,6 +292,16 @@ export function nonOwnerChildRefusal(subject: string) {
 }
 
 /**
+ * The one refusal a remote non-owner gets for giving, changing or removing a subject's household_role on a brain that
+ * serves several people, before any record about it is read, so it says nothing about records the caller cannot read.
+ */
+export function nonOwnerRoleRefusal(subject: string, role: string) {
+  if (role === 'child') return nonOwnerChildRefusal(subject);
+  return opError('household_reclassify', `Only the brain's owner can give, change or remove the household_role of ${subject} on a brain that serves several people, since the household records about it are placed from it, so nothing was written.`,
+    `Ask the brain's owner to run gbrain household replace --about ${subject}${role ? ' --role ' + role : ''} on the brain host, or to make this change as the owner.`);
+}
+
+/**
  * Write admission for a page's household fields, on every import path (put_page, edit_page, the household ops, sync
  * projection and staged imports; import-file.ts, which holds a caller that does not say it is trusted to the remote
  * rules; the streamed import holds these pages so they take this path). It
@@ -255,8 +311,8 @@ export function nonOwnerChildRefusal(subject: string) {
  *   about it follow: a remote caller cannot take a subject out of child, or give it a role that would widen records
  *   kept to adults because of it; nobody narrows a subject, or makes a child of one that has no class (a page
  *   deleted by sync and written again), while records about it are still shared with helpers. On a brain that serves
- *   several people a remote caller other than the owner cannot narrow a subject at all, and is refused the same way
- *   whatever records exist, so the refusal tells it nothing about records it cannot read.
+ *   several people a remote caller other than the owner cannot give, change or remove a subject's role at all, and is
+ *   refused the same way whatever records exist, so the refusal tells it nothing about records it cannot read.
  * - A household record is placed (placeHouseholdFrontmatter). A remote write cannot widen it: it cannot retype it to
  *   another type, move it from adults to shared (dropping a child from about, removing audience: adults, changing its
  *   kind), or widen its stored readers.
@@ -276,7 +332,7 @@ export async function householdWriteAdmission(engine: Pick<BrainEngine, 'execute
   const record = live?.type === HOUSEHOLD_TYPE ? live : null;
   const decision = await placeHouseholdFrontmatter(engine, sourceId, parsed.frontmatter, parsed.tags, previous, parsed);
   if (!remote || !record) return;
-  const widened = record.frontmatter?.household_audience === 'adults' && decision.audience === 'shared';
+  const widened = record.frontmatter?.household_audience === 'adults' && decision.audience !== 'adults';
   if (widened || await readersWiden(engine, readerList(parsed.frontmatter.readable_by), readerList(record.frontmatter?.readable_by))) {
     throw reclassifyRefusal(`This write would let more people read ${slug} than read it now (a child dropped from about, audience: adults removed, a shared kind, or wider readable_by), and only the brain's owner can widen a household record, so nothing was written.`,
       'Keep the record\'s about, audience, kind and readable_by as stored, or ask the brain\'s owner to make the change on the brain host.', ['gbrain', 'get', slug], 'Shows the record as stored; changes nothing.');
@@ -289,18 +345,14 @@ async function subjectAdmission(engine: Pick<BrainEngine, 'executeRaw' | 'getCon
   const to = subjectClass(parsed);
   const role = parsed.type === HOUSEHOLD_TYPE ? '' : String(parsed.frontmatter.household_role ?? '').trim().toLowerCase();
   const keep = to === 'unclassified' || !role;
+  const before = live && live.type !== HOUSEHOLD_TYPE ? String(live.frontmatter?.household_role ?? '').trim().toLowerCase() : '';
+  if (remote && owner && (before !== role || from !== to) && await placedReaders(engine, 'adults') && !await owner()) throw nonOwnerRoleRefusal(slug, role);
   if (remote && from !== to && (from === 'child' || (to === 'not_child' && (await recordsAbout(engine, sourceId, slug)).some(row => heldBySubject(row.frontmatter))))) {
     throw reclassifyRefusal('Only the brain\'s owner can take ' + slug + ' out of household_role child, or give it a role that would widen household records already kept to adults because of it, so nothing was written.',
       'Keep the page\'s type and household_role as they are, or ask the brain\'s owner to run gbrain household replace --about ' + slug + (keep ? '' : ' --role ' + role) + '.',
       ['gbrain', 'household', 'replace', '--about', slug, ...(keep ? [] : ['--role', role])], 'Changes the role on the brain host and re-places the records about it.');
   }
   if (from === to || to === 'not_child' || from === 'child') return;
-  if (remote && owner && await placedReaders(engine, 'adults') && !await owner()) {
-    if (to === 'child') throw nonOwnerChildRefusal(slug);
-    throw reclassifyRefusal('Only the brain\'s owner can take ' + slug + ' out of its household_role, since the household records about it may have to be narrowed to adults first, so nothing was written.',
-      'Keep the page\'s household_role, or ask the brain\'s owner to run gbrain household replace --about ' + slug + ' on the brain host.',
-      ['gbrain', 'household', 'replace', '--about', slug], 'Narrows the records about the subject to adults on the brain host.');
-  }
   const shared = await sharedRecordsAbout(engine, sourceId, slug);
   if (!shared.length) return;
   throw reclassifyRefusal(shared.length + ' household record(s) about ' + slug + ' are shared with helpers, and this change would leave them readable by helpers, so nothing was written.',
@@ -313,13 +365,20 @@ async function subjectAdmission(engine: Pick<BrainEngine, 'executeRaw' | 'getCon
  * Delete admission for a subject page (delete_page, before the soft delete or purge). A remote caller cannot delete a
  * subject while live household records are about it (their readers were written from its role), and nobody deletes a
  * subject while records about it are still shared with helpers (they would stay wider than the table, which reads an
- * absent subject as unclassified). gbrain household replace --about narrows the records first.
+ * absent subject as unclassified). On a brain that serves several people a remote caller other than the owner cannot
+ * delete a subject at all, refused the same way whatever records exist. gbrain household replace --about narrows the
+ * records first.
  */
-export async function householdDeleteAdmission(engine: BrainEngine, sourceId: string, slug: string, ctxRemote: boolean | undefined): Promise<void> {
+export async function householdDeleteAdmission(engine: BrainEngine, sourceId: string, slug: string, ctxRemote: boolean | undefined, owner: boolean): Promise<void> {
   const remote = ctxRemote !== false;
   const page = await engine.getPage(slug, { sourceId });
   if (!page || page.type === HOUSEHOLD_TYPE || page.frontmatter?.household_role === undefined) return;
   if (await remoteTargetHidden(engine, ctxRemote, sourceId, slug)) return;
+  if (remote && !owner && await placedReaders(engine, 'adults')) {
+    throw reclassifyRefusal('Only the brain\'s owner can delete ' + slug + ', since it has a household_role and the household records about it may have to be narrowed first, so nothing was deleted.',
+      'Ask the brain\'s owner to run gbrain household replace --about ' + slug + ' (it narrows the records about it to adults), then delete the page on the brain host.',
+      ['gbrain', 'household', 'replace', '--about', slug], 'Narrows the records about the subject to adults before it is deleted.');
+  }
   const records = await recordsAbout(engine, sourceId, slug);
   const shared = subjectClass(page) === 'not_child' ? await sharedRecordsAbout(engine, sourceId, slug) : [];
   if (!shared.length && !(remote && records.length)) return;

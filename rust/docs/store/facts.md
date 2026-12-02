@@ -51,7 +51,7 @@ their own page (`page_hidden`; see [salience.md](salience.md#private-pages-exclu
 |---|---|
 | A row is hidden when its provenance page (`source_markdown_slug`, same source) fails the reader check or the privacy check. A row with no page is kept. | `privateFactFilterForCaller`, 1012; `privatePagesFilterForCaller`, 631 |
 | The entity page and, for a row with an entity, the holding page (`memory/unattributed` or `…/memory/unattributed`) must pass the reader check; with `entityPrivacy` they must pass the privacy check too. | `privateEntityFilterForCaller`, 984 |
-| A bare name key (an `entity_slug` with no `/`) is also hidden when the page at `<dir>/<key>` fails the reader or privacy check, for each directory of `NAME_KEY_PAGE_DIRS` (people, companies, hosts, projects, concepts, funds, orgs, organizations). | `NAME_KEY_PAGE_DIRS`, `src/core/entities/basename-dirs.ts` |
+| A bare name key (an `entity_slug` with no `/`) is also hidden when the page at `<dir>/<key>` fails the reader or privacy check, for each directory of `NAME_KEY_PAGE_DIRS` (people, companies, hosts, projects, concepts, funds, orgs, organizations, deals, teams, products, services, vendors). | `NAME_KEY_PAGE_DIRS`, `src/core/entities/basename-dirs.ts` |
 | The shared-held ruling is always passed with no caller record. | `sharedHeldRuledSql`, 996; `callerRelaxesPrivacy`, 1026; `processPrivacyRelaxed`, 1137 |
 | Reader check: a page whose frontmatter has a `readable_by` key is hidden. A page of a plain type passes; any other type passes only when `gbrain_access_origin_restricted` is false. | `privatePagesFilterForCaller`, 631; `gbrain_access_origin_restricted`, `src/core/schema-migrations/v305-access-lineage-designs.ts:42` |
 | `gbrain_access_origin_restricted`: an atom whose `source_slug` page names readers; a question or synthesized concept with a `concept-provenance` / `synthesized_from` input that names readers or whose `source_slug` page does; a `life-chronicle` event whose `event.depth` page names readers; then any `derived_from` page that names readers. | `v305-access-lineage-designs.ts:42-77` |
@@ -167,7 +167,7 @@ counter is `M next_facts_id`.
 | `F 0x04 source source_markdown_slug id` | empty | Rows of a page. |
 | `F 0x05 source source_markdown_slug row_num` | id | `idx_facts_fence_key` (unique). |
 | `F 0x06 target referrer` | empty | `superseded_by` back-links, so a deleted row clears its referrers (`ON DELETE SET NULL`). |
-| `F 0x07 source entity dimension value_hash source_markdown_slug valid_from` | id | `idx_facts_ontology_stint_dedup` (unique). |
+| `F 0x07 source entity dimension value_hash source_markdown_slug valid_from` | id | `idx_facts_ontology_stint_dedup` (unique). A row with no `valid_from` writes no entry: Postgres counts NULLs distinct, so undated observations never collide, and the re-key duplicate drop never ranks them. |
 | `F 0x08 id` | `LoopRecord` (JSON) | One `open_loops` row. Its counter is `M next_open_loops_id`. |
 | `F 0x09 source dedup_key` | id | `open_loops_dedup` (unique). |
 | `F 0x0A source fact_id` | `AttemptRecord` (JSON) | One `fact_relink_attempts` row (primary key `(source_id, fact_id)`). `fact_id` is sign-flipped big-endian, so key order is numeric order. |
@@ -542,7 +542,7 @@ call `brain.expireFactUntil` (`expire_fact_until` with `day_or_time` in `crates/
 member is named `facts` in `rust-engine/members.ts` and refuses by name with `engine_capability_missing` until the store
 (served by `facts/forget.rs`, below) the thirteen of `facts/remember_reads.rs`, `listFactProvenance` (`facts/provenance.rs`, above) and the six of `facts/recall.rs` (both below), none is implemented on Rust
 yet: each is named `facts` in `rust-engine/members.ts` and refuses by name with `engine_capability_missing` until the store
-serves it. Two `factWithdrawnRefusal` reads in `single-prepare.ts` are still raw (the withdrawal lane owns them).
+serves it. The one `factWithdrawnRefusal` read in `single-prepare.ts` that remains is still raw (the withdrawal lane owns it); a remote caller no longer reaches it, and the visibility-floor read beside it is gone.
 
 | Group | Members | What the store would need |
 | --- | --- | --- |
@@ -790,8 +790,8 @@ provenance page hides the row; then the entity, session, `since` (on `valid_from
   `trustRankSql` is.
 - `readEntityNewestFacts` reads the named entity slugs in one source: active rows, no audit source,
   `worldOnly` and the private-provenance policy for a remote caller, then `projectionEligibleSql` (a
-  soft-deleted page, a live quarantined provenance page, the trust floor). `valid_from` is the timestamptz
-  text Postgres prints. The caller collapses copies of one claim before its caps.
+  soft-deleted page, a live quarantined provenance page, a fact marked in `needs_rederive`, the trust floor),
+  all before the 50-row cut. `valid_from` is the timestamptz text Postgres prints. The caller collapses copies of one claim before its caps.
 - `listFactsForRelevance` serves the pool reads only. Its caller `collectFactCandidates` still makes
   other reads on the way (the word stems, the facts embedding column, the named-entity anchor and the
   nearest-vector arm); on Rust each of those is served or refused by the family that owns it.
